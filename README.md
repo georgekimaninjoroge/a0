@@ -16,7 +16,7 @@
 
 NM-ST3 is a rules-based execution system for CFD instruments. Entries are gated entirely by confirmed structural shifts intersected with zone confluence. No discretionary input, no indicator-stacking, no manual override at signal level.
 
-System operates on 15-minute resolution across `XAUUSD`, `EURAUD`, `GBPAUD`.
+System operates on 15-minute resolution across any CFD pair, with primary focus on `XAUUSD` and `XAGUSD`.
 
 ---
 
@@ -35,19 +35,20 @@ Entry condition: `zone_match AND structure_confirm AND session_valid AND NOT new
 
 ---
 
-## Backtest Summary
+## Backtest Results
 
 | Metric | Value |
 |---|---|
+| Sample period | ~1.5 years |
+| Sample size | ~50,000 bars (15m) |
 | Annualized return | 6–7% |
 | Win rate | 50–70% |
 | Risk per position | 1% equity |
 | Min. reward:risk | 1:2 |
 | Entry trigger | Confirmed structural shift |
-| Resolution | 15m |
 | Trade frequency | Low |
 
-Source data: `trades_mt5.csv`. Figures revise per model version (current: v5).
+Source: CSV trade log. Figures revise per model version (current: v5).
 
 ---
 
