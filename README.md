@@ -46,7 +46,7 @@ Entry condition: `zone_match AND structure_confirm AND session_valid AND NOT new
 | Risk per position | 1% equity |
 | Min. reward:risk | 1:2 |
 | Entry trigger | Confirmed structural shift |
-| Trade frequency | Low |
+| Entry selectivity | ~0.05% of bars qualify |
 
 Source: CSV trade log. Figures revise per model version (current: v5).
 
