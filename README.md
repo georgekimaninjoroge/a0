@@ -14,7 +14,7 @@
 
 ## Overview
 
-NM-ST3 is a rules-based execution system for CFD instruments. Entries are gated entirely by market-structure state (CHoCH/BOS confirmation) intersected with zone confluence (Supply/Demand). No discretionary input, no indicator-stacking, no manual override at signal level.
+NM-ST3 is a rules-based execution system for CFD instruments. Entries are gated entirely by confirmed structural shifts intersected with zone confluence. No discretionary input, no indicator-stacking, no manual override at signal level.
 
 System operates on 15-minute resolution across `XAUUSD`, `EURAUD`, `GBPAUD`.
 
@@ -23,8 +23,8 @@ System operates on 15-minute resolution across `XAUUSD`, `EURAUD`, `GBPAUD`.
 ## Architecture
 
 ```
-zone_engine.py        Supply/Demand zone detection
-structure_engine.py   CHoCH / BOS structure-shift detection
+zone_engine.py        Liquidity-zone detection
+structure_engine.py   Structural-shift detection
 session_filter.py     Session-window gating
 news_filter.py        Economic-calendar blackout (Finnhub)
 execution_engine.py   Position sizing, SL/TP, exposure caps
@@ -43,7 +43,7 @@ Entry condition: `zone_match AND structure_confirm AND session_valid AND NOT new
 | Win rate | 50–70% |
 | Risk per position | 1% equity |
 | Min. reward:risk | 1:2 |
-| Entry trigger | CHoCH + BOS |
+| Entry trigger | Confirmed structural shift |
 | Resolution | 15m |
 | Trade frequency | Low |
 
@@ -74,13 +74,32 @@ python backtest_mt5.py
 
 ---
 
+## Dependencies
+
+| Module | Purpose |
+|---|---|
+| `numpy` | Numerical computation |
+| `pandas` | Time-series / OHLCV handling |
+| `MetaTrader5` | Broker terminal integration |
+| `tvDatafeed` | Chart data feed |
+| `requests` | HTTP (news-calendar fetch) |
+| `pytz` | Timezone handling |
+
+`tvDatafeed` installs from source, not PyPI:
+```bash
+pip install git+https://github.com/StreamAlpha/tvdatafeed.git
+```
+Rest via `pip install -r requirements.txt`.
+
+---
+
 ## Module Reference
 
 | File | Function |
 |---|---|
 | `Run.py` | Live/backtest orchestrator |
-| `zone_engine.py` | Supply & Demand zone identification |
-| `structure_engine.py` | Market-structure shift detection |
+| `zone_engine.py` | Liquidity-zone identification |
+| `structure_engine.py` | Structural-shift detection |
 | `session_filter.py` | Session-window gating |
 | `news_filter.py` | High-impact news blackout |
 | `execution_engine.py` | Sizing, SL/TP, risk enforcement |
