@@ -55,8 +55,8 @@ Source: CSV trade log. Figures revise per model version (current: v3).
 ## Setup
 
 ```bash
-git clone https://github.com/georgekimaninjoroge/NM-Capital.git
-cd NM-Capital
+git clone https://github.com/georgekimaninjoroge/NM-ST3.git
+cd NM-ST3
 python -m venv env
 env\Scripts\activate
 pip install -r requirements.txt
