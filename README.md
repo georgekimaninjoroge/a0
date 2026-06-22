@@ -48,7 +48,7 @@ Entry condition: `zone_match AND structure_confirm AND session_valid AND NOT new
 | Entry trigger | Confirmed structural shift |
 | Entry selectivity | ~0.05% of bars qualify |
 
-Source: CSV trade log. Figures revise per model version (current: v5).
+Source: CSV trade log. Figures revise per model version (current: v3).
 
 ---
 
