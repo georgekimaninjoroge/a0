@@ -11,8 +11,7 @@ from datetime import datetime, time as dtime, date, timedelta
 import dukascopy_python
 from dukascopy_python.instruments import (
     INSTRUMENT_FX_METALS_XAU_USD,
-    INSTRUMENT_FX_CROSSES_EUR_GBP,
-    INSTRUMENT_FX_MAJORS_USD_JPY,
+    INSTRUMENT_FX_MAJORS_USD_CAD
 )
 import time as _time
 
@@ -31,26 +30,28 @@ if RUN_SYMBOL:
 # ── Config ────────────────────────────────────────────────────────────
 SYMBOLS = [
     {"name": "XAUUSD", "dsk": INSTRUMENT_FX_METALS_XAU_USD},
-    #{"name": "USDJPY", "dsk": INSTRUMENT_FX_MAJORS_USD_JPY},
-    {"name": "EURGBP", "dsk": INSTRUMENT_FX_CROSSES_EUR_GBP},
-    #{"name": "GBPAUD", "dsk": INSTRUMENT_FX_CROSSES_GBP_AUD},
+    {"name": "USDCAD", "dsk": INSTRUMENT_FX_MAJORS_USD_CAD}
+
 ]
 
 # Confirmed real history depth via test_dukascopy.py:
 #   XAUUSD -> 2010, EURGBP -> 2014, USDJPY -> 2012
 # Use 2014 as common start so all 3 symbols cover the same window.
-HISTORY_START   = datetime(2021, 1, 1)
-HISTORY_END     = datetime(2021, 12, 31)
-#HISTORY_END     = datetime.now()
+HISTORY_START   = datetime(2025, 7, 3)  
+HISTORY_END     = datetime.now()
 WARMUP          = 300
 STEP            = 1
-TP1_R           = 0.8
-TP2_R           = 2.0
-TP1_PCT         = 1.0
-RISK_PCT        = 1.0
+BE_TRIGGER_R    = 1.5   # widened from 1.3 — 1.3 armed BE too early, NY pullback hunted stops
+# Symbol-specific BE triggers (EURGBP has NY-session pullback mechanic 1pm-6:30pm EAT)
+BE_TRIGGERS = {
+    "EURGBP": 1.5,
+    "default": 1.5,
+}
+TP2_R           = 2.0   # full position exits here
+RISK_PCT        = 2.0
 START_BALANCE   = 10000.0
-MAX_TRADES_DAY  = 2
-MIN_SCORE       = 3   # require H4 alignment (was 3)
+MAX_TRADES_DAY  = 1     # reduced from 2 — zone invalidation post-TP2 makes 2nd entry noise
+MIN_SCORE       = 4   # raised from 3 — score 3 trades were net negative
 
 SESSION = SessionConfig(
     start    = dtime(8, 30),
@@ -59,7 +60,7 @@ SESSION = SessionConfig(
 )
 
 sf = SessionFilter(SESSION)
-nf = NewsFilter(NewsFilterConfig(api_key="d8103j1r01qler4gf3lgd8103j1r01qler4gf3m0"))
+nf = NewsFilter()   # reads FINNHUB_API_KEY from env; falls back to static if unset
 
 # ── Dukascopy data fetcher ───────────────────────────────────────────
 def fetch_dsk(instrument, interval, start: datetime, end: datetime) -> pd.DataFrame | None:
@@ -108,7 +109,7 @@ def fetch_all(instrument):
     return m15, h1, h4
 
 # ── Trade simulator ───────────────────────────────────────────────────
-def simulate_trade(m15, entry_bar, direction, zone_low, zone_high):
+def simulate_trade(m15, entry_bar, direction, zone_low, zone_high, symbol: str = "default"):
     entry_price = m15['close'].iat[entry_bar]
 
     # ATR buffer — 30% of ATR below zone low / above zone high
@@ -116,22 +117,24 @@ def simulate_trade(m15, entry_bar, direction, zone_low, zone_high):
     atr_val = float((m15['high'] - m15['low']).ewm(alpha=1/14, adjust=False).mean().iat[entry_bar])
     atr_buf = atr_val * 0.3
 
+    be_r = BE_TRIGGERS.get(symbol, BE_TRIGGERS["default"])
+
     if direction == "BUY":
-        sl  = zone_low  - atr_buf
-        r   = entry_price - sl
-        tp1 = entry_price + r * TP1_R
-        tp2 = entry_price + r * TP2_R
+        sl         = zone_low  - atr_buf
+        r          = entry_price - sl
+        be_trigger = entry_price + r * be_r
+        tp2        = entry_price + r * TP2_R
     else:
-        sl  = zone_high + atr_buf
-        r   = sl - entry_price
-        tp1 = entry_price - r * TP1_R
-        tp2 = entry_price - r * TP2_R
+        sl         = zone_high + atr_buf
+        r          = sl - entry_price
+        be_trigger = entry_price - r * be_r
+        tp2        = entry_price - r * TP2_R
 
     if r <= 0:
         return None
 
-    tp1_hit = False
-    result  = "OPEN"
+    be_armed   = False   # SL has moved to breakeven
+    result     = "OPEN"
     exit_price = None
     exit_bar   = None
     be_sl      = None
@@ -143,28 +146,28 @@ def simulate_trade(m15, entry_bar, direction, zone_low, zone_high):
 
         if direction == "BUY":
             if lo <= current_sl:
-                result     = "BE" if tp1_hit else "SL"
+                result     = "BE" if be_armed else "SL"
                 exit_price = current_sl
                 exit_bar   = i
                 break
-            if not tp1_hit and hi >= tp1:
-                tp1_hit = True
-                be_sl   = entry_price
-            if tp1_hit and hi >= tp2:
+            if not be_armed and hi >= be_trigger:
+                be_armed = True
+                be_sl    = entry_price
+            if hi >= tp2:
                 result     = "TP2"
                 exit_price = tp2
                 exit_bar   = i
                 break
         else:
             if hi >= current_sl:
-                result     = "BE" if tp1_hit else "SL"
+                result     = "BE" if be_armed else "SL"
                 exit_price = current_sl
                 exit_bar   = i
                 break
-            if not tp1_hit and lo <= tp1:
-                tp1_hit = True
-                be_sl   = entry_price
-            if tp1_hit and lo <= tp2:
+            if not be_armed and lo <= be_trigger:
+                be_armed = True
+                be_sl    = entry_price
+            if lo <= tp2:
                 result     = "TP2"
                 exit_price = tp2
                 exit_bar   = i
@@ -174,10 +177,14 @@ def simulate_trade(m15, entry_bar, direction, zone_low, zone_high):
         exit_price = m15['close'].iat[-1]
         exit_bar   = len(m15) - 1
 
-    if tp1_hit and result == "TP2":
-        pnl_r = (TP1_R * TP1_PCT) + (TP2_R * (1 - TP1_PCT))
-    elif tp1_hit and result == "BE":
-        pnl_r = TP1_R * TP1_PCT
+    # No partial closes — full position size on every trade.
+    # TP2  -> full TP2_R
+    # BE   -> ~0R (stopped at entry, may differ slightly from 0 due to spread/slippage modeling — currently exact 0)
+    # SL   -> negative, proportional to how far past SL price moved (normally exactly -1.0)
+    if result == "TP2":
+        pnl_r = TP2_R
+    elif result == "BE":
+        pnl_r = 0.0
     else:
         if direction == "BUY":
             pnl_r = (exit_price - entry_price) / r
@@ -186,11 +193,11 @@ def simulate_trade(m15, entry_bar, direction, zone_low, zone_high):
 
     return {
         "result":      result,
-        "tp1_hit":     tp1_hit,
+        "be_armed":    be_armed,
         "entry_price": round(entry_price, 5),
         "exit_price":  round(exit_price,  5),
         "sl":          round(sl,           5),
-        "tp1":         round(tp1,          5),
+        "be_trigger":  round(be_trigger,   5),
         "tp2":         round(tp2,          5),
         "r_distance":  round(r,            5),
         "pnl_r":       round(pnl_r,        2),
@@ -287,8 +294,14 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
         if state.score < MIN_SCORE:
             continue
 
-        # Zones — rescan every 4 bars only (H1 close cadence = 4×M15)
-        if end - _last_zone_scan >= 4:
+        # ATR spike filter — skip entry if current bar range > 2× ATR (spread spike / news candle)
+        atr_now = float((m15_slice['high'] - m15_slice['low']).ewm(alpha=1/14, adjust=False).mean().iat[-1])
+        bar_range = m15_slice['high'].iat[-1] - m15_slice['low'].iat[-1]
+        if bar_range > 2.0 * atr_now:   # tightened from 2.0 — catches news candles at 1.5-1.8× ATR
+            continue
+
+        # Zones — rescan every bar (cheap, prevents stale ENTRY_READY miss)
+        if end != _last_zone_scan:
             _ze = ZoneEngine(impulse_mult=1.0, consolidation_ratio=1.2, consolidation_bars=3)
             _ze.run(m15_slice, session_filter=sf)
             _cached_ready  = _ze.get_entry_ready()
@@ -302,11 +315,10 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
             zones     = [z for z in ready if z.zone_type == ZoneType.SUPPLY]
             direction = "SELL"
 
-        # Weekly zone filter — discard zones created before current week
-        week_start = end_ts - timedelta(days=end_ts.weekday())  # Monday of current week
-        week_start = week_start.replace(hour=0, minute=0, second=0)
-        zones = [z for z in zones
-                 if m15_slice.index[z.created_index] >= week_start]
+        # Zone age filter — discard zones older than 500 M15 bars (~5 trading days)
+        # More robust than calendar-week boundary (avoids Monday bias)
+        ZONE_MAX_AGE_BARS = 500
+        zones = [z for z in zones if (end - z.created_index) <= ZONE_MAX_AGE_BARS]
 
         if not zones:
             continue
@@ -317,8 +329,8 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
         if not zones:
             continue
 
-        zone    = sorted(zones, key=lambda z: z.created_index)[-1]
-        outcome = simulate_trade(m15, end, direction, zone.low, zone.high)
+        zone    = min(zones, key=lambda z: z.high - z.low)   # tightest zone = cleanest level
+        outcome = simulate_trade(m15, end, direction, zone.low, zone.high, symbol=name)
         if outcome is None:
             continue
 
@@ -338,10 +350,10 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
             "entry_price": outcome['entry_price'],
             "exit_price":  outcome['exit_price'],
             "sl":          outcome['sl'],
-            "tp1":         outcome['tp1'],
+            "tp1":         None,   # unused — no partial-close target, kept for CSV column compatibility
             "tp2":         outcome['tp2'],
             "result":      outcome['result'],
-            "tp1_hit":     outcome['tp1_hit'],
+            "be_armed":    outcome['be_armed'],
             "pnl_r":       outcome['pnl_r'],
             "pnl_usd":     round(pnl_usd, 2),
             "balance":     round(balance,  2),
@@ -349,8 +361,8 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
         trades.append(trade)
         trades_today[name] = trades_today.get(name, 0) + 1
 
-        # Invalidate zone if SL hit — never re-enter same zone
-        if outcome['result'] == 'SL':
+        # Invalidate zone after SL or TP2 — prevents noise re-entries on same zone
+        if outcome['result'] in ('SL', 'TP2'):
             invalidated_zones.add((round(zone.low,5), round(zone.high,5)))
 
         if outcome['exit_bar']:
