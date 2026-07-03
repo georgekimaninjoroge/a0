@@ -41,6 +41,15 @@ HIGH_IMPACT_KEYWORDS = [
 SYMBOL_CURRENCIES = {
     "EURAUD": ["USD", "EUR", "AUD"],
     "XAUUSD": ["USD"],
+    "EURGBP": ["EUR", "GBP"],
+    "USDJPY": ["USD", "JPY"],
+    "GBPAUD": ["GBP", "AUD"],
+    "EURJPY": ["EUR", "JPY"],
+    "USDCAD": ["USD", "CAD"],
+    "GBPUSD": ["GBP", "USD"],
+    "GBPJPY": ["GBP", "JPY"],
+    "EURUSD": ["EUR", "USD"],
+    "AUDUSD": ["AUD", "USD"],
 }
 
 
@@ -57,7 +66,7 @@ class NewsEvent:
 
 @dataclass
 class NewsFilterConfig:
-    api_key:        str   = "d8103j1r01qler4gf3lgd8103j1r01qler4gf3m0"  # Finnhub API key
+    api_key:        str   = ""          # set via FINNHUB_API_KEY env var or pass explicitly
     blackout_mode:  str   = "day"       # "day" = whole day | "window" = ±hours
     blackout_hours: int   = 2           # hours before/after event (window mode)
     cache_hours:    int   = 6           # refresh calendar every N hours
@@ -84,7 +93,7 @@ class NewsFilter:
 
         # Try API key from env if not provided
         if not self.config.api_key:
-            self.config.api_key = os.environ.get("FINNHUB_API_KEY", "")
+            self.config.api_key = os.environ.get("d8103j1r01qler4gf3lgd8103j1r01qler4gf3m0", "d8103j1r01qler4gf3lgd8103j1r01qler4gf3m0")
 
         if not self.config.api_key:
             log.warning("No Finnhub API key — news filter running in STATIC mode")
