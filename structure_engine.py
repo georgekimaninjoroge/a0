@@ -1,6 +1,16 @@
 """
 structure_engine.py
 Port of StructureEngine.mqh -> Python
+
+v2: added directional efficiency (Kaufman ER) — augments the ATR-size
+regime classifier with an actual "is this move going somewhere" check.
+ATR regime alone only measures range magnitude, not direction — large
+choppy ranges and clean trends both register as ATR-expanded. Efficiency
+ratio (net move / total path) tells them apart: ~1.0 = straight line move,
+~0 = noise. VOLATILE stays a hard block either way (too unstable to trust
+regardless of efficiency). TRENDING and RANGING both now require proof of
+direction before counting toward score/tradeable — RANGING needs a higher
+bar since it gets no help from the vol-size signal.
 """
 import numpy as np
 import pandas as pd
@@ -35,6 +45,8 @@ class StructureState:
     atr_current:     float     = 0.0
     atr_ma:          float     = 0.0
     cum_delta:       float     = 0.0
+    efficiency:      float     = 0.0   # NEW — Kaufman ER, 0 (noise) .. 1 (straight line)
+    directional:     bool      = False # NEW — efficiency cleared required threshold
 
     def __str__(self):
         return (f"[SE] trend={self.trend.name} regime={self.regime.name} "
@@ -43,6 +55,7 @@ class StructureState:
                 f"H1={'BULL' if self.h1_bull else 'BEAR' if self.h1_bear else 'NONE'} | "
                 f"delta={self.cum_delta:.2f} | "
                 f"ATR={self.atr_current:.5f}/{self.atr_ma:.5f} | "
+                f"ER={self.efficiency:.2f} dir={self.directional} | "
                 f"BOS={self.bos_level:.5f} CHoCH={self.choch_level:.5f}")
 
 @dataclass
@@ -67,14 +80,19 @@ class TFState:
 class StructureEngine:
     def __init__(self, pivot_len=5, atr_period=14, atr_ma_period=20,
                  delta_lookback=50, score_threshold=3, atr_volatile_mult=2.0,
-                 atr_trend_mult=1.2):
-        self.pivot_len         = pivot_len
-        self.atr_period        = atr_period
-        self.atr_ma_period     = atr_ma_period
-        self.delta_lookback    = delta_lookback
-        self.score_threshold   = score_threshold
-        self.atr_volatile_mult = atr_volatile_mult
-        self.atr_trend_mult    = atr_trend_mult
+                 atr_trend_mult=1.3,
+                 efficiency_period=20, efficiency_threshold=0.35,
+                 efficiency_threshold_range=0.50):
+        self.pivot_len                  = pivot_len
+        self.atr_period                 = atr_period
+        self.atr_ma_period              = atr_ma_period
+        self.delta_lookback             = delta_lookback
+        self.score_threshold            = score_threshold
+        self.atr_volatile_mult          = atr_volatile_mult
+        self.atr_trend_mult             = atr_trend_mult
+        self.efficiency_period          = efficiency_period
+        self.efficiency_threshold       = efficiency_threshold   # ER bar when regime==TRENDING
+        self.efficiency_threshold_range = efficiency_threshold_range  # stricter ER bar when regime==RANGING
         self.h4    = TFState()
         self.h1    = TFState()
         self.m15   = TFState()
@@ -197,9 +215,27 @@ class StructureEngine:
         delta    = np.where(mask, ((cl-lo) - (hi-cl)) / safe_rng, 0)
         return float(delta.sum())
 
+    # ── Directional efficiency (Kaufman ER) ──────────────────────────
+    @staticmethod
+    def _calc_efficiency_ratio(df: pd.DataFrame, period: int) -> float:
+        """
+        net move / total path traveled over `period` bars.
+        1.0 = straight-line move (pure trend). ~0 = pure noise/chop.
+        Same ATR-measured range size can score anywhere 0-1 depending on
+        HOW price got there — this is what the ATR regime classifier can't see.
+        """
+        closes = df['close'].iloc[-period-1:]
+        if len(closes) < period + 1:
+            return 0.0
+        net_change  = abs(closes.iat[-1] - closes.iat[0])
+        path_length = closes.diff().abs().sum()
+        if path_length <= 0:
+            return 0.0
+        return float(net_change / path_length)
+
     # ── Score ────────────────────────────────────────────────────────
-    def _calc_score(self, h4_dir, h1_dir, regime_trend, delta_aligned):
-        s = sum([h4_dir, h1_dir, regime_trend, delta_aligned])
+    def _calc_score(self, h4_dir, h1_dir, directional, delta_aligned):
+        s = sum([h4_dir, h1_dir, directional, delta_aligned])
         if self.h4.last_event == Structure.BOS and self.h1.last_event == Structure.BOS:
             s += 1
         return s
@@ -219,7 +255,11 @@ class StructureEngine:
                 self._process_bar(st, hi, lo, cl, i)
 
         regime, atr_cur, atr_ma = self._classify_regime(h1_df)
-        cum_delta = self._calc_cum_delta(m15_df)
+        cum_delta      = self._calc_cum_delta(m15_df)
+        efficiency_h1  = self._calc_efficiency_ratio(h1_df,  self.efficiency_period)
+        efficiency_m15 = self._calc_efficiency_ratio(m15_df, self.efficiency_period)
+        # Use the lower of H1/M15 ER — both must show direction, not just H1
+        efficiency = min(efficiency_h1, efficiency_m15)
 
         h4b = self.h4.confirmed_trend == Trend.BULL
         h4r = self.h4.confirmed_trend == Trend.BEAR
@@ -235,22 +275,30 @@ class StructureEngine:
         # H4 does NOT gate the trade — only adds to score
 
         da = (trend == Trend.BULL and cum_delta > 0) or (trend == Trend.BEAR and cum_delta < 0)
-        rt = regime == Regime.TRENDING
+
+        # RANGING gets no help from the vol-size signal, so demand a
+        # higher efficiency bar before trusting direction there.
+        eff_threshold = (self.efficiency_threshold if regime == Regime.TRENDING
+                         else self.efficiency_threshold_range)
+        directional = efficiency >= eff_threshold
 
         score = self._calc_score(
             h4b if trend == Trend.BULL else h4r,
             h1b if trend == Trend.BULL else h1r,
-            rt, da
+            directional, da
         ) if trend != Trend.NONE else 0
 
         s = self.state
         s.trend           = trend
         s.regime          = regime
         s.score           = score
-        s.tradeable       = score >= self.score_threshold and regime == Regime.TRENDING and trend != Trend.NONE
+        # VOLATILE stays hard-blocked regardless of efficiency — too unstable
+        # to trust either way. TRENDING/RANGING both allowed IF directional.
+        s.tradeable       = (score >= self.score_threshold and trend != Trend.NONE
+                              and regime != Regime.VOLATILE and directional)
         s.h4_bull         = h4b; s.h1_bull = h1b
         s.h4_bear         = h4r; s.h1_bear = h1r
-        s.regime_trending = rt
+        s.regime_trending = (regime == Regime.TRENDING)
         s.delta_positive  = cum_delta > 0
         s.delta_negative  = cum_delta < 0
         s.last_event      = self.h1.last_event
@@ -260,6 +308,8 @@ class StructureEngine:
         s.atr_current     = atr_cur
         s.atr_ma          = atr_ma
         s.cum_delta       = cum_delta
+        s.efficiency      = efficiency   # min(H1_ER, M15_ER) — both TFs must be directional
+        s.directional     = directional
         return s
 
     def get_state(self):
