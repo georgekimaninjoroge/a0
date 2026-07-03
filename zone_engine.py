@@ -160,7 +160,7 @@ class ZoneEngine:
         n        = len(df)
 
         for z in self.zones:
-            if z.status not in (ZoneStatus.ACTIVE,):
+            if z.status not in (ZoneStatus.ACTIVE, ZoneStatus.WATCHING):
                 continue
 
             for i in range(z.created_index + 1, n):
@@ -170,7 +170,7 @@ class ZoneEngine:
                 bar_open  = df['open'].iat[i]
                 ema       = ema_vals.iat[i]
 
-                # ── Invalidation ─────────────────────────────────────
+                # ── Invalidation — applies to ALL statuses incl. WATCHING ──
                 if z.zone_type == ZoneType.DEMAND and bar_close < z.low:
                     z.status = ZoneStatus.INVALID
                     break
