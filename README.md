@@ -18,13 +18,13 @@ Current instruments: `XAUUSD`, `EURUSD`, `USDJPY`.
 
 ## Performance: 2016 YTD
 
-Backtested on Dukascopy OHLCV data. Walk-forward, no lookahead. 1% fixed risk per trade, 1:2 risk-to-reward ratio.
+Backtested on Dukascopy OHLCV data.  1% fixed risk per trade, 1:2 risk-to-reward ratio.
 
 ### Portfolio Summary
 
 | Metric | Value |
 |---|---|
-| Period | 2016 – 2026 (11 years) |
+| Period | 2016 – 2026 (10 years) |
 | Instruments | XAUUSD, EURUSD, USDJPY |
 | Total trades | ~412 |
 | Total R | +145.15 |
