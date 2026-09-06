@@ -39,7 +39,7 @@ Backtested on Dukascopy OHLCV data.  1% fixed risk per trade, 1:2 risk-to-reward
 | Sharpe ratio (0% RFR) | 1.80 |
 | Sharpe ratio (4% RFR) | 1.28 |
 | Calmar ratio | 1.38 |
-| Positive years | 11 / 11 |
+| Positive years | 10 / 10 |
 
 ### Year-by-Year Breakdown
 
@@ -57,13 +57,13 @@ Backtested on Dukascopy OHLCV data.  1% fixed risk per trade, 1:2 risk-to-reward
 | 2025 | 48 | +3.31 | 25.0% | −10.07% | +3.0% | +0.25% |
 | 2026 | ~48 | +23.87 | 42.0% | −3.58% | +26.4% | +3.33% |
 
-### Per-Symbol Performance (11 Years)
+### Per-Symbol Performance (10 Years)
 
 | Symbol | Total R | Positive Years | Best Year | Worst Year |
 |---|---|---|---|---|
-| XAUUSD | +50.28 | 10 / 11 | +11.00 (2016) | −0.65 (2018) |
-| EURUSD | +49.92 | 10 / 11 | +12.00 (2017) | −2.70 (2024) |
-| USDJPY | +41.70 | 9 / 11 | +10.00 (2026) | −4.00 (2016) |
+| XAUUSD | +50.28 | 9 / 10 | +11.00 (2016) | −0.65 (2018) |
+| EURUSD | +49.92 | 9 / 10 | +12.00 (2017) | −2.70 (2024) |
+| USDJPY | +41.70 | 8 / 10 | +10.00 (2026) | −4.00 (2016) |
 
 ---
 
