@@ -1,17 +1,11 @@
 # news_filter.py
 """
-News filter for NM-ST3 — blocks trading on high-impact news days.
-Uses Finnhub economic calendar (free API key required).
+News filter — live forward deployment only.
 
-Get free key: https://finnhub.io/register
-Set env var:  set FINNHUB_API_KEY=your_key_here
+Source: ForexFactory JSON feed (this/next/last week), cached to disk.
 
-Blocked events per symbol:
-  EURAUD → USD, EUR, AUD high impact
-  XAUUSD → USD high impact (NFP, CPI, FOMC always)
-
-Blackout window: entire day of event (conservative)
-or ±2 hours around event time (precise mode).
+USD full-day blocks : CPI, Core CPI, PPI, FOMC statement/rate/projections/presser, Fed Chair
+All other H-impact  : ±window_minutes (default 15) around release
 """
 
 import os
@@ -19,288 +13,169 @@ import json
 import logging
 import requests
 from datetime import datetime, timedelta, date
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 log = logging.getLogger("NXCPTL.news")
 
-# ── High-impact event keywords ────────────────────────────────────────
-HIGH_IMPACT_KEYWORDS = [
-    "nonfarm", "nfp", "non-farm",
-    "cpi", "consumer price",
-    "fomc", "fed rate", "federal funds", "interest rate decision",
-    "gdp",
-    "unemployment",
-    "pce",
-    "rba rate", "rba decision",        # AUD
-    "ecb rate", "ecb decision",        # EUR
-    "retail sales",
+# ── Symbol → currencies ───────────────────────────────────────────────────────
+SYMBOL_CURRENCIES = {
+    "XAUUSD": ["USD"],
+    "EURAUD": ["EUR", "AUD"],
+    "EURGBP": ["EUR", "GBP"],
+    "AUDUSD": ["AUD", "USD"],
+    "GBPAUD": ["GBP", "AUD"],
+    "USDJPY": ["USD", "JPY"],
+}
+
+# ── Full-day block keywords (USD only) ────────────────────────────────────────
+USD_FULL_DAY_KEYWORDS = [
+    "cpi", "core cpi",
+    "ppi", "core ppi", "producer price",
+    "fomc statement", "federal funds rate",
+    "fomc economic projections", "fomc press conference",
+    "fed chair", "fed chairman",
 ]
 
-# Currencies that affect each symbol
-SYMBOL_CURRENCIES = {
-    "EURAUD": ["USD", "EUR", "AUD"],
-    "XAUUSD": ["USD"],
-    "EURGBP": ["EUR", "GBP"],
-    "USDJPY": ["USD", "JPY"],
-    "GBPAUD": ["GBP", "AUD"],
-    "EURJPY": ["EUR", "JPY"],
-    "USDCAD": ["USD", "CAD"],
-    "GBPUSD": ["GBP", "USD"],
-    "GBPJPY": ["GBP", "JPY"],
-    "EURUSD": ["EUR", "USD"],
-    "AUDUSD": ["AUD", "USD"],
+# ── FF JSON feed URLs ─────────────────────────────────────────────────────────
+FF_FEEDS = {
+    "lastweek": "https://nfs.faireconomy.media/ff_calendar_lastweek.json",
+    "thisweek":  "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+    "nextweek":  "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
 }
+FF_CACHE_PATH = os.path.join(os.path.dirname(__file__), ".ff_news_cache.json")
+RELEVANT_CCY  = {"USD", "EUR", "GBP", "AUD", "JPY"}
 
 
 @dataclass
 class NewsEvent:
-    event:    str
-    country:  str
     currency: str
-    impact:   str       # "high" "medium" "low"
-    time:     datetime
-    actual:   str = ""
-    estimate: str = ""
-
-
-@dataclass
-class NewsFilterConfig:
-    api_key:        str   = ""          # set via FINNHUB_API_KEY env var or pass explicitly
-    blackout_mode:  str   = "day"       # "day" = whole day | "window" = ±hours
-    blackout_hours: int   = 2           # hours before/after event (window mode)
-    cache_hours:    int   = 6           # refresh calendar every N hours
+    event:    str
+    dt:       datetime   # UTC
+    full_day: bool = False
 
 
 class NewsFilter:
     """
-    Fetches economic calendar from Finnhub and blocks trading
-    around high-impact events.
+    Instantiate once per session. Query per bar.
 
-    Usage:
-        nf = NewsFilter(NewsFilterConfig(api_key="your_key"))
-        if nf.is_news_day(date.today(), "EURAUD"):
-            print("Skip today — high impact news")
-        event = nf.next_event_today("XAUUSD")
+        nf = NewsFilter()                          # fetch live on init
+        nf = NewsFilter(cache_only=True)           # use cached data, no fetch
+        nf.is_blocked(bar_dt_utc, "XAUUSD")       # True = skip bar
+        nf.is_news_day(some_date,  "XAUUSD")       # True = full-day block
     """
 
-    BASE_URL = "https://finnhub.io/api/v1/calendar/economic"
+    def __init__(self,
+                 cache_path: str  = FF_CACHE_PATH,
+                 cache_only: bool = False):
 
-    def __init__(self, config: NewsFilterConfig = NewsFilterConfig()):
-        self.config = config
-        self._cache: list[NewsEvent] = []
-        self._cache_time: Optional[datetime] = None
+        self._events: list[NewsEvent] = []
+        self._cache_path = cache_path
 
-        # Try API key from env if not provided
-        if not self.config.api_key:
-            self.config.api_key = os.environ.get("d8103j1r01qler4gf3lgd8103j1r01qler4gf3m0", "d8103j1r01qler4gf3lgd8103j1r01qler4gf3m0")
+        live_evs = self._fetch_live(cache_path, cache_only=cache_only)
+        self._events.extend(live_evs)
+        log.info(f"NewsFilter ready: {len(self._events)} events")
 
-        if not self.config.api_key:
-            log.warning("No Finnhub API key — news filter running in STATIC mode")
+    # ── Live FF feed ──────────────────────────────────────────────────────────
+    def _fetch_live(self, cache_path: str,
+                    cache_only: bool = False) -> list[NewsEvent]:
+        raw: list[dict] = []
 
-    # ── Fetch ─────────────────────────────────────────────────────────
-    def _fetch(self) -> list[NewsEvent]:
-        """Fetch next 14 days of economic events from Finnhub."""
-        if not self.config.api_key:
-            return self._static_events()
+        if not cache_only:
+            try:
+                for label, url in FF_FEEDS.items():
+                    r = requests.get(url, timeout=10)
+                    r.raise_for_status()
+                    data = r.json()
+                    raw.extend(data)
+                    log.info(f"FF feed '{label}': {len(data)} rows")
+                with open(cache_path, "w") as f:
+                    json.dump(raw, f)
+            except Exception as e:
+                log.warning(f"FF live fetch failed ({e}), trying cache")
+                raw = self._load_cache(cache_path)
+        else:
+            raw = self._load_cache(cache_path)
 
-        now   = datetime.utcnow()
-        start = now.strftime("%Y-%m-%d")
-        end   = (now + timedelta(days=14)).strftime("%Y-%m-%d")
+        return self._parse_ff_json(raw)
 
-        url = (f"{self.BASE_URL}"
-               f"?from={start}&to={end}"
-               f"&token={self.config.api_key}")
-        try:
-            resp = requests.get(url, timeout=10)
-            resp.raise_for_status()
-            data = resp.json()
-            events = []
-            for e in data.get("economicCalendar", []):
-                impact = e.get("impact", "").lower()
-                if impact != "high":
-                    continue
-                event_name = e.get("event", "").lower()
-                if not any(kw in event_name for kw in HIGH_IMPACT_KEYWORDS):
-                    continue
-                try:
-                    dt = datetime.strptime(e["time"], "%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    continue
-                events.append(NewsEvent(
-                    event    = e.get("event", ""),
-                    country  = e.get("country", ""),
-                    currency = e.get("unit", ""),   # Finnhub uses "unit" for currency
-                    impact   = impact,
-                    time     = dt,
-                    actual   = str(e.get("actual",   "")),
-                    estimate = str(e.get("estimate", "")),
-                ))
-            log.info(f"NewsFilter: fetched {len(events)} high-impact events")
-            return events
-        except Exception as ex:
-            log.error(f"NewsFilter fetch error: {ex} — falling back to static")
-            return self._static_events()
+    def _load_cache(self, cache_path: str) -> list[dict]:
+        if os.path.exists(cache_path):
+            with open(cache_path) as f:
+                data = json.load(f)
+            log.info(f"Cache loaded: {len(data)} rows")
+            return data
+        log.error("No cache available. News filter inactive.")
+        return []
 
-    def _refresh_if_stale(self):
-        now = datetime.utcnow()
-        if (self._cache_time is None or
-                (now - self._cache_time).seconds > self.config.cache_hours * 3600):
-            self._cache = self._fetch()
-            self._cache_time = now
-
-    # ── Static fallback — hardcoded 2026 key dates ────────────────────
-    @staticmethod
-    def _static_events() -> list[NewsEvent]:
-        """
-        Hardcoded high-impact dates for 2026.
-        Update monthly if not using API key.
-        Format: (YYYY, M, D, H, MM, event_name, currency)
-        """
-        raw = [
-            # NFP — first Friday of each month
-            (2026, 1,  2,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 2,  6,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 3,  6,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 4,  3,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 5,  1,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 6,  5,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 7,  2,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 8,  7,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 9,  4,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 10, 2,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 11, 6,  13, 30, "Nonfarm Payrolls", "USD"),
-            (2026, 12, 4,  13, 30, "Nonfarm Payrolls", "USD"),
-            # CPI — usually 2nd Wed of month
-            (2026, 1,  14, 13, 30, "CPI", "USD"),
-            (2026, 2,  11, 13, 30, "CPI", "USD"),
-            (2026, 3,  11, 13, 30, "CPI", "USD"),
-            (2026, 4,  10, 13, 30, "CPI", "USD"),
-            (2026, 5,  13, 13, 30, "CPI", "USD"),
-            (2026, 6,  10, 13, 30, "CPI", "USD"),
-            (2026, 7,  14, 13, 30, "CPI", "USD"),
-            (2026, 8,  12, 13, 30, "CPI", "USD"),
-            (2026, 9,  11, 13, 30, "CPI", "USD"),
-            (2026, 10, 13, 13, 30, "CPI", "USD"),
-            (2026, 11, 12, 13, 30, "CPI", "USD"),
-            (2026, 12,  9, 13, 30, "CPI", "USD"),
-            # FOMC — 8 meetings/year
-            (2026, 1,  28, 19,  0, "FOMC Rate Decision", "USD"),
-            (2026, 3,  18, 19,  0, "FOMC Rate Decision", "USD"),
-            (2026, 5,   6, 19,  0, "FOMC Rate Decision", "USD"),
-            (2026, 6,  17, 19,  0, "FOMC Rate Decision", "USD"),
-            (2026, 7,  29, 19,  0, "FOMC Rate Decision", "USD"),
-            (2026, 9,  16, 19,  0, "FOMC Rate Decision", "USD"),
-            (2026, 10, 28, 19,  0, "FOMC Rate Decision", "USD"),
-            (2026, 12,  9, 19,  0, "FOMC Rate Decision", "USD"),
-            # RBA — first Tuesday of month (AUD)
-            (2026, 2,  3,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 3,  3,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 4,  7,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 5,  5,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 6,  2,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 7,  7,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 8,  4,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 9,  1,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 10, 6,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 11, 3,  3,  30, "RBA Rate Decision", "AUD"),
-            (2026, 12, 1,  3,  30, "RBA Rate Decision", "AUD"),
-            # ECB — ~6 weeks apart (EUR)
-            (2026, 1,  30, 13, 15, "ECB Rate Decision", "EUR"),
-            (2026, 3,  5,  13, 15, "ECB Rate Decision", "EUR"),
-            (2026, 4,  16, 13, 15, "ECB Rate Decision", "EUR"),
-            (2026, 6,  4,  13, 15, "ECB Rate Decision", "EUR"),
-            (2026, 7,  23, 13, 15, "ECB Rate Decision", "EUR"),
-            (2026, 9,  10, 13, 15, "ECB Rate Decision", "EUR"),
-            (2026, 10, 22, 13, 15, "ECB Rate Decision", "EUR"),
-            (2026, 12, 3,  13, 15, "ECB Rate Decision", "EUR"),
-        ]
+    def _parse_ff_json(self, rows: list[dict]) -> list[NewsEvent]:
         events = []
-        for y, mo, d, h, mi, name, ccy in raw:
+        for row in rows:
+            if row.get("impact", "").lower() != "high":
+                continue
+            ccy = str(row.get("country", "")).upper()
+            if ccy not in RELEVANT_CCY:
+                continue
+            ev_str = str(row.get("title", ""))
+            dt_str = row.get("date", "")
+            try:
+                dt_str_clean = dt_str[:19]
+                dt_local = datetime.fromisoformat(dt_str_clean)
+                if "-05:00" in dt_str or "-0500" in dt_str:
+                    dt_utc = dt_local + timedelta(hours=5)
+                elif "-04:00" in dt_str or "-0400" in dt_str:
+                    dt_utc = dt_local + timedelta(hours=4)
+                else:
+                    dt_utc = dt_local  # already UTC or unknown
+            except Exception:
+                continue
             events.append(NewsEvent(
-                event    = name,
-                country  = "US" if ccy == "USD" else ccy,
                 currency = ccy,
-                impact   = "high",
-                time     = datetime(y, mo, d, h, mi),
+                event    = ev_str,
+                dt       = dt_utc,
+                full_day = self._is_full_day(ccy, ev_str),
             ))
         return events
 
-    # ── Public API ────────────────────────────────────────────────────
+    # ── Helpers ───────────────────────────────────────────────────────────────
+    def _is_full_day(self, currency: str, event: str) -> bool:
+        if currency != "USD":
+            return False
+        return any(kw in event.lower() for kw in USD_FULL_DAY_KEYWORDS)
+
+    def _relevant(self, symbol: str) -> list[NewsEvent]:
+        ccys = [c.upper() for c in SYMBOL_CURRENCIES.get(symbol, ["USD"])]
+        return [e for e in self._events if e.currency in ccys]
+
+    # ── Query API ─────────────────────────────────────────────────────────────
     def is_news_day(self, check_date: date, symbol: str) -> bool:
-        """
-        True if check_date has a high-impact event affecting symbol's currencies.
-        In day mode: blocks entire day.
-        """
-        self._refresh_if_stale()
-        currencies = SYMBOL_CURRENCIES.get(symbol, ["USD"])
+        return any(
+            ev.full_day and ev.dt.date() == check_date
+            for ev in self._relevant(symbol)
+        )
 
-        for ev in self._cache:
-            if ev.time.date() != check_date:
-                continue
-            if ev.currency.upper() in [c.upper() for c in currencies]:
-                log.info(f"News block: {ev.event} ({ev.currency}) on {check_date} "
-                         f"for {symbol}")
-                return True
+    def is_blocked(self, bar_dt_utc: datetime, symbol: str,
+                   window_minutes: int = 15) -> bool:
+        window = timedelta(minutes=window_minutes)
+        for ev in self._relevant(symbol):
+            if ev.full_day:
+                if ev.dt.date() == bar_dt_utc.date():
+                    return True
+            else:
+                if abs(bar_dt_utc - ev.dt) <= window:
+                    return True
         return False
 
-    def is_news_window(self, check_dt: datetime, symbol: str) -> bool:
-        """
-        True if check_dt is within blackout_hours of a high-impact event.
-        Use this for ±2hr window mode.
-        """
-        self._refresh_if_stale()
-        currencies  = SYMBOL_CURRENCIES.get(symbol, ["USD"])
-        window_hrs  = timedelta(hours=self.config.blackout_hours)
+    def upcoming(self, symbol: str, from_dt: datetime,
+                 days: int = 7) -> list[NewsEvent]:
+        cutoff = from_dt + timedelta(days=days)
+        return sorted(
+            [e for e in self._relevant(symbol) if from_dt <= e.dt <= cutoff],
+            key=lambda e: e.dt,
+        )
 
-        for ev in self._cache:
-            if ev.currency.upper() not in [c.upper() for c in currencies]:
-                continue
-            if abs(check_dt - ev.time) <= window_hrs:
-                log.info(f"News window block: {ev.event} @ {ev.time} "
-                         f"within {self.config.blackout_hours}h of {check_dt}")
-                return True
-        return False
-
-    def upcoming_events(self, symbol: str, days: int = 7) -> list[NewsEvent]:
-        """Return upcoming high-impact events for symbol's currencies."""
-        self._refresh_if_stale()
-        currencies = SYMBOL_CURRENCIES.get(symbol, ["USD"])
-        now        = datetime.utcnow()
-        cutoff     = now + timedelta(days=days)
-        return [
-            ev for ev in self._cache
-            if ev.currency.upper() in [c.upper() for c in currencies]
-            and now <= ev.time <= cutoff
-        ]
-
-    def print_upcoming(self, days: int = 14):
-        """Print all upcoming high-impact events."""
-        self._refresh_if_stale()
-        now    = datetime.utcnow()
-        cutoff = now + timedelta(days=days)
-        events = [e for e in self._cache if now <= e.time <= cutoff]
-        events.sort(key=lambda e: e.time)
-
-        print(f"\n── Upcoming high-impact events (next {days} days) ──")
-        if not events:
-            print("  None found")
-            return
-        for ev in events:
-            print(f"  {ev.time.strftime('%Y-%m-%d %H:%M')} UTC | "
-                  f"{ev.currency:3s} | {ev.event}")
-        print()
-
-
-# ── Quick test ────────────────────────────────────────────────────────
-if __name__ == "__main__":
-    import logging
-    logging.basicConfig(level=logging.INFO)
-
-    nf = NewsFilter()   # no API key = static mode
-    nf.print_upcoming(days=30)
-
-    today = date.today()
-    for sym in ["EURAUD", "XAUUSD"]:
-        blocked = nf.is_news_day(today, sym)
-        print(f"{sym} today ({today}): {'BLOCKED' if blocked else 'CLEAR'}")
+    def refresh(self):
+        """Re-fetch FF feeds and reload events. Call daily or on session start."""
+        self._events.clear()
+        self._events.extend(self._fetch_live(self._cache_path))
+        log.info(f"NewsFilter refreshed: {len(self._events)} events")
