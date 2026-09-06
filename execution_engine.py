@@ -24,7 +24,7 @@ from typing import Optional
 import MetaTrader5 as mt5
 import pandas as pd
 
-from structure_engine import StructureEngine, Trend, Regime
+from structure_engine import StructureEngine, Trend
 from zone_engine      import ZoneEngine, Zone, ZoneType, ZoneStatus
 from session_filter   import SessionFilter, SessionConfig
 
@@ -43,7 +43,7 @@ class RiskConfig:
     max_heat_pct:       float = 3.0       # max total % at risk across all trades
     atr_sl_buffer:      float = 0.5       # ATR multiplier added beyond zone edge for SL
     tp1_r:              float = 1.0       # first partial close at 1R
-    tp2_r:              float = 3.0       # final close at 3R
+    tp2_r:              float = 2.0       # final close at 2R — matches backtest
     tp1_pct:            float = 0.5       # % of position to close at TP1
     vol_norm_atr_ref:   float = 0.0       # reference ATR for vol normalization
                                           # 0 = disabled, set e.g. 0.0010 for EURUSD
@@ -358,17 +358,16 @@ class ExecutionEngine:
 
         # Structure
         se = StructureEngine()
-        se.init(h4, h1, m15)
         state = se.update(h4, h1, m15)
 
         if not state.tradeable:
             log.info(f"{symbol}: structure not tradeable "
-                     f"(trend={state.trend.name} score={state.score})")
+                     f"(trend={state.trend.name})")
             return
 
         # Zones on M15
-        ze = ZoneEngine()
-        ze.run(m15)
+        ze = ZoneEngine(impulse_mult=1.0, lookback_bars=1)  # synced with backtest
+        ze.run(m15, session_filter=self.session)
         ready_zones = ze.get_entry_ready()
 
         # Filter zones matching trend direction
@@ -381,11 +380,21 @@ class ExecutionEngine:
             log.info(f"{symbol}: no entry-ready zones in trend direction")
             return
 
-        # Use most recent zone
-        zone = sorted(zones, key=lambda z: z.created_index)[-1]
+        # Use tightest zone — matches backtest logic
+        zone = min(zones, key=lambda z: z.high - z.low)
+
+        # H4 displacement filter — only enter when H4 is actively displacing (not pulling back/consolidating)
+        atr_m15   = self.bridge.get_atr(symbol, sym_cfg.timeframe_m15)
+        h4_bar    = h4.iloc[-1]
+        h4_body   = abs(h4_bar['close'] - h4_bar['open'])
+        bull_aln  = state.trend == Trend.BULL and h4_bar['close'] > h4_bar['open']
+        bear_aln  = state.trend == Trend.BEAR and h4_bar['close'] < h4_bar['open']
+        if not (h4_body > atr_m15 * 1.5 and (bull_aln or bear_aln)):
+            log.info(f"{symbol}: H4 not displacing — skip (body={h4_body:.5f} threshold={atr_m15*2.5:.5f})")
+            return
 
         # Check price is near zone (within 1 ATR)
-        atr   = self.bridge.get_atr(symbol, sym_cfg.timeframe_m15)
+        atr   = atr_m15
         tick  = mt5.symbol_info_tick(symbol)
         if tick is None:
             return
@@ -406,7 +415,7 @@ class ExecutionEngine:
         # Execute
         log.info(f"{symbol}: SIGNAL | {state.trend.name} | "
                  f"zone={zone.low:.5f}-{zone.high:.5f} | "
-                 f"score={state.score} | entry={price:.5f}")
+                 f"entry={price:.5f}")
 
         ok = self.orders.enter_trade(symbol, zone, atr, balance, magic)
         if ok:
