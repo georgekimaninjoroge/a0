@@ -11,14 +11,17 @@ from datetime import datetime, time as dtime, date, timedelta
 import dukascopy_python
 from dukascopy_python.instruments import (
     INSTRUMENT_FX_METALS_XAU_USD,
-    INSTRUMENT_FX_MAJORS_USD_CAD
+    INSTRUMENT_FX_CROSSES_EUR_AUD,
+    INSTRUMENT_FX_CROSSES_EUR_GBP,
+    INSTRUMENT_FX_MAJORS_AUD_USD,
+    INSTRUMENT_FX_MAJORS_USD_JPY,
+    INSTRUMENT_FX_MAJORS_EUR_USD
 )
 import time as _time
 
 from structure_engine import StructureEngine, Trend
 from zone_engine      import ZoneEngine, ZoneType
 from session_filter   import SessionFilter, SessionConfig
-from news_filter      import NewsFilter, NewsFilterConfig
 
 sys.stdout.reconfigure(encoding='utf-8', errors='ignore')
 
@@ -30,28 +33,30 @@ if RUN_SYMBOL:
 # ── Config ────────────────────────────────────────────────────────────
 SYMBOLS = [
     {"name": "XAUUSD", "dsk": INSTRUMENT_FX_METALS_XAU_USD},
-    {"name": "USDCAD", "dsk": INSTRUMENT_FX_MAJORS_USD_CAD}
+    {"name": "USDJPY", "dsk": INSTRUMENT_FX_MAJORS_USD_JPY},
+    {"name": "EURUSD", "dsk": INSTRUMENT_FX_MAJORS_EUR_USD},
 
-]
+    ]
 
 # Confirmed real history depth via test_dukascopy.py:
 #   XAUUSD -> 2010, EURGBP -> 2014, USDJPY -> 2012
 # Use 2014 as common start so all 3 symbols cover the same window.
-HISTORY_START   = datetime(2025, 7, 3)  
-HISTORY_END     = datetime.now()
+HISTORY_START   = datetime(2016, 1, 1) 
+HISTORY_END = datetime(2017, 1, 1)
+#  HISTORY_END     = datetime.now()
 WARMUP          = 300
 STEP            = 1
-BE_TRIGGER_R    = 1.5   # widened from 1.3 — 1.3 armed BE too early, NY pullback hunted stops
-# Symbol-specific BE triggers (EURGBP has NY-session pullback mechanic 1pm-6:30pm EAT)
+BE_TRIGGER_R    = 1   # lowered from 1.5 — arm BE earlier, protect capital in ranging envs
+# Symbol-specific BE triggers
 BE_TRIGGERS = {
-    "EURGBP": 1.5,
-    "default": 1.5,
+    "EURGBP": 1,
+    "default": 1,
 }
-TP2_R           = 2.0   # full position exits here
-RISK_PCT        = 2.0
+TP2_R           = 2.0   # full position exits at 1:2
+RISK_PCT        = 0.01  # fixed 1% risk per trade
+
 START_BALANCE   = 10000.0
-MAX_TRADES_DAY  = 1     # reduced from 2 — zone invalidation post-TP2 makes 2nd entry noise
-MIN_SCORE       = 4   # raised from 3 — score 3 trades were net negative
+MAX_TRADES_DAY  = 1
 
 SESSION = SessionConfig(
     start    = dtime(8, 30),
@@ -60,7 +65,6 @@ SESSION = SessionConfig(
 )
 
 sf = SessionFilter(SESSION)
-nf = NewsFilter()   # reads FINNHUB_API_KEY from env; falls back to static if unset
 
 # ── Dukascopy data fetcher ───────────────────────────────────────────
 def fetch_dsk(instrument, interval, start: datetime, end: datetime) -> pd.DataFrame | None:
@@ -115,7 +119,7 @@ def simulate_trade(m15, entry_bar, direction, zone_low, zone_high, symbol: str =
     # ATR buffer — 30% of ATR below zone low / above zone high
     # prevents wicks stopping out before reversal
     atr_val = float((m15['high'] - m15['low']).ewm(alpha=1/14, adjust=False).mean().iat[entry_bar])
-    atr_buf = atr_val * 0.3
+    atr_buf = atr_val * 0.5
 
     be_r = BE_TRIGGERS.get(symbol, BE_TRIGGERS["default"])
 
@@ -177,10 +181,7 @@ def simulate_trade(m15, entry_bar, direction, zone_low, zone_high, symbol: str =
         exit_price = m15['close'].iat[-1]
         exit_bar   = len(m15) - 1
 
-    # No partial closes — full position size on every trade.
-    # TP2  -> full TP2_R
-    # BE   -> ~0R (stopped at entry, may differ slightly from 0 due to spread/slippage modeling — currently exact 0)
-    # SL   -> negative, proportional to how far past SL price moved (normally exactly -1.0)
+    # Full position — TP2, BE, or SL
     if result == "TP2":
         pnl_r = TP2_R
     elif result == "BE":
@@ -221,19 +222,28 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
     _cached_ready     = []
     _last_zone_scan   = -1   # zones that got SL'd — never re-enter
 
+    # Annual tracking
+    _current_year      = None
+    _year_trades       = []
+    _year_start_bal    = START_BALANCE
+    # Detect if backtest spans >1 year (check start vs end)
+    _bt_start_year     = m15.index[WARMUP].year
+    _bt_end_year       = m15.index[-1].year
+    _is_multi_year     = _bt_end_year > _bt_start_year
+
     # ── TRUE WALK-FORWARD ─────────────────────────────────────────────
     # Init structure engine ONCE on warmup period only
     # Then update bar by bar — no lookahead
     print(f"  Building initial structure (warmup {WARMUP} bars)...")
     se = StructureEngine()
-    se.init(
-        h4[h4.index <= m15.index[WARMUP]],
-        h1[h1.index <= m15.index[WARMUP]],
-        m15.iloc[:WARMUP+1]
-    )
 
-    prev_h4_bar = m15.index[WARMUP]
-    prev_h1_bar = m15.index[WARMUP]
+    prev_h4_bar   = m15.index[WARMUP]
+    prev_h1_bar   = m15.index[WARMUP]
+    _cached_state = None        # last MarketState — reused until new H1 bar
+    _last_h1_bar  = None        # track last H1 bar seen
+
+    # Pre-build H1 position index for fast slicing
+    h1_times = h1.index.values.astype('datetime64[ns]')  # numpy array for fast searchsorted
 
     total_bars = len(range(WARMUP, len(m15) - 1, STEP))
     total_bars  = len(range(WARMUP, len(m15) - 1, STEP))
@@ -247,9 +257,13 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
             _elapsed  = _time.time() - _sym_start
             _pct      = _bar_count / total_bars * 100
             _eta      = (_elapsed / _bar_count) * (total_bars - _bar_count)
+            def _fmt_time(s):
+                h, r = divmod(int(s), 3600)
+                m, s = divmod(r, 60)
+                return f"{h}h {m}m {s}s" if h else f"{m}m {s}s"
             print(f"  Progress: {_pct:.0f}% ({_bar_count:,}/{total_bars:,}) | "
-                  f"Elapsed: {int(_elapsed//60)}m{int(_elapsed%60)}s | "
-                  f"ETA: {int(_eta//60)}m{int(_eta%60)}s | "
+                  f"Elapsed: {_fmt_time(_elapsed)} | "
+                  f"ETA: {_fmt_time(_eta)} | "
                   f"Trades: {len(trades)}",
                   flush=True)
         end_ts   = m15.index[end]
@@ -265,9 +279,6 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
             continue
 
         # News filter
-        if nf.is_news_day(end_date, name):
-            continue
-
         # Skip bars inside active trade
         if end in skipped_bars:
             continue
@@ -277,32 +288,35 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
             continue
 
         # Incremental structure update — only process new bars
-        h1_slice  = h1[h1.index <= end_ts]
-        h4_slice  = h4[h4.index <= end_ts]
+        # Fast slice using searchsorted
+        h1_pos    = int(np.searchsorted(h1_times, np.datetime64(end_ts), side='right'))
+        h1_slice  = h1.iloc[:h1_pos]
         m15_slice = m15.iloc[:end+1]
 
-        if len(h1_slice) < 50 or len(h4_slice) < 20:
+        if len(h1_slice) < 50:
             continue
 
-        # Update SE incrementally (no full rescan)
-        state = se.update(h4_slice, h1_slice, m15_slice)
+        # Only re-run SE when H1 bar changes (saves ~75% of SE calls)
+        cur_h1_bar = h1_slice.index[-1]
+        if cur_h1_bar != _last_h1_bar:
+            _cached_state = se.update(None, h1_slice, m15_slice)
+            _last_h1_bar  = cur_h1_bar
 
-        if not state.tradeable:
+        state = _cached_state
+        if state is None or not state.tradeable:
             continue
 
-        # Score gate — require score >= MIN_SCORE
-        if state.score < MIN_SCORE:
-            continue
+        # Score gate removed — tradeable = H1+M15 Supertrend agree
 
         # ATR spike filter — skip entry if current bar range > 2× ATR (spread spike / news candle)
         atr_now = float((m15_slice['high'] - m15_slice['low']).ewm(alpha=1/14, adjust=False).mean().iat[-1])
         bar_range = m15_slice['high'].iat[-1] - m15_slice['low'].iat[-1]
-        if bar_range > 2.0 * atr_now:   # tightened from 2.0 — catches news candles at 1.5-1.8× ATR
+        if bar_range > 1.5 * atr_now:   # tightened to 1.5 — filters chop/news spikes more aggressively
             continue
 
         # Zones — rescan every bar (cheap, prevents stale ENTRY_READY miss)
         if end != _last_zone_scan:
-            _ze = ZoneEngine(impulse_mult=1.0, consolidation_ratio=1.2, consolidation_bars=3)
+            _ze = ZoneEngine(impulse_mult=1.0, lookback_bars=3)  # synced with live
             _ze.run(m15_slice, session_filter=sf)
             _cached_ready  = _ze.get_entry_ready()
             _last_zone_scan = end
@@ -330,11 +344,23 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
             continue
 
         zone    = min(zones, key=lambda z: z.high - z.low)   # tightest zone = cleanest level
+
+        # H4 displacement filter — only enter when H4 is actively displacing (not pulling back/consolidating)
+        h4_pos  = int(np.searchsorted(h4.index.values.astype('datetime64[ns]'), np.datetime64(end_ts), side='right'))
+        if h4_pos > 0:
+            h4_bar   = h4.iloc[h4_pos - 1]
+            h4_body  = abs(h4_bar['close'] - h4_bar['open'])
+            h4_displacing = h4_body > atr_now * 1.5  # H4 body > 1.5× M15 ATR = displacement
+            bull_aligned  = direction == "BUY"  and h4_bar['close'] > h4_bar['open']
+            bear_aligned  = direction == "SELL" and h4_bar['close'] < h4_bar['open']
+            if not (h4_displacing and (bull_aligned or bear_aligned)):
+                continue
+
         outcome = simulate_trade(m15, end, direction, zone.low, zone.high, symbol=name)
         if outcome is None:
             continue
 
-        risk_usd = balance * (RISK_PCT / 100)
+        risk_usd = balance * RISK_PCT
         pnl_usd  = outcome['pnl_r'] * risk_usd
         balance += pnl_usd
 
@@ -361,6 +387,20 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
         trades.append(trade)
         trades_today[name] = trades_today.get(name, 0) + 1
 
+        # Annual mid-run stats (only if multi-year backtest)
+        if _is_multi_year:
+            trade_year = end_ts.year
+            if _current_year is None:
+                _current_year = trade_year
+            if trade_year != _current_year:
+                # Year rolled over — print completed year
+                print(f"\n  ── {name} {_current_year} COMPLETE ──")
+                print_annual_stats(_year_trades, name, _current_year, _year_start_bal)
+                _year_start_bal = balance
+                _year_trades    = []
+                _current_year   = trade_year
+            _year_trades.append(trade)
+
         # Invalidate zone after SL or TP2 — prevents noise re-entries on same zone
         if outcome['result'] in ('SL', 'TP2'):
             invalidated_zones.add((round(zone.low,5), round(zone.high,5)))
@@ -371,6 +411,11 @@ def backtest(name: str, m15, h1, h4) -> list[dict]:
 
         print(f"  [{name}] {end_ts} | {direction} | {outcome['result']:4s} | "
               f"R={outcome['pnl_r']:+.2f} | bal=${balance:,.2f}")
+
+    # Flush final year if multi-year
+    if _is_multi_year and _year_trades:
+        print(f"\n  ── {name} {_current_year} COMPLETE ──")
+        print_annual_stats(_year_trades, name, _current_year, _year_start_bal)
 
     return trades
 
@@ -410,6 +455,113 @@ def print_stats(trades: list[dict], name: str):
     print(f"  Monthly R : {total_r/months:+.2f}R/month")
     print(f"{'─'*50}")
 
+# ── Annual stats printer ──────────────────────────────────────────────
+def print_annual_stats(trades: list[dict], name: str, year: int, start_bal: float):
+    """Print full stats block for a single year — same format as print_stats."""
+    if not trades:
+        print(f"\n{name} {year}: No trades")
+        return
+    df      = pd.DataFrame(trades)
+    total   = len(df)
+    wins    = (df['pnl_r'] > 0).sum()
+    winrate = wins / total * 100
+    avg_r   = df['pnl_r'].mean()
+    total_r = df['pnl_r'].sum()
+    tp2s    = (df['result'] == 'TP2').sum()
+    bes     = (df['result'] == 'BE').sum()
+    sls     = (df['result'] == 'SL').sum()
+    end_bal = df['balance'].iloc[-1]
+    max_dd  = (df['balance'].cummax() - df['balance']).max()
+    months  = max(1, (df['entry_time'].iloc[-1] - df['entry_time'].iloc[0]).days / 30)
+    ret_pct = (end_bal - start_bal) / start_bal * 100
+
+    print(f"\n{'─'*50}")
+    print(f"  {name} — {year}")
+    print(f"{'─'*50}")
+    print(f"  Period    : {df['entry_time'].iloc[0].date()} → {df['entry_time'].iloc[-1].date()}")
+    print(f"  Months    : {months:.1f}")
+    print(f"  Trades    : {total} ({total/months:.1f}/month)")
+    print(f"  Win rate  : {winrate:.1f}%")
+    print(f"  Avg R     : {avg_r:+.2f}")
+    print(f"  Total R   : {total_r:+.2f}")
+    print(f"  TP2 hits  : {tp2s} ({tp2s/total*100:.0f}%)")
+    print(f"  BE exits  : {bes}  ({bes/total*100:.0f}%)")
+    print(f"  SL hits   : {sls} ({sls/total*100:.0f}%)")
+    print(f"  Max DD    : ${max_dd:,.2f}")
+    print(f"  Final bal : ${end_bal:,.2f}")
+    print(f"  Return    : {ret_pct:+.1f}%")
+    print(f"  Monthly R : {total_r/months:+.2f}R/month")
+    print(f"{'─'*50}")
+
+
+def print_cross_year_table(trades: list[dict], name: str):
+    """Print per-year breakdown table for one symbol."""
+    if not trades:
+        return
+    df = pd.DataFrame(trades)
+    df['year'] = pd.to_datetime(df['entry_time']).dt.year
+    years = sorted(df['year'].unique())
+
+    if len(years) < 2:
+        return  # only show table if multi-year
+
+    print(f"\n{'─'*60}")
+    print(f"  {name} — YEAR BY YEAR")
+    print(f"{'─'*60}")
+    print(f"  {'Year':<6} {'Trades':>6} {'WR':>6} {'TotalR':>8} {'AvgR':>7} "
+          f"{'TP2':>5} {'BE':>5} {'SL':>5} {'MaxDD':>9} {'Ret%':>7}")
+    print(f"  {'─'*6} {'─'*6} {'─'*6} {'─'*8} {'─'*7} "
+          f"{'─'*5} {'─'*5} {'─'*5} {'─'*9} {'─'*7}")
+
+    for yr in years:
+        y = df[df['year'] == yr]
+        total   = len(y)
+        wins    = (y['pnl_r'] > 0).sum()
+        winrate = wins / total * 100
+        avg_r   = y['pnl_r'].mean()
+        total_r = y['pnl_r'].sum()
+        tp2s    = (y['result'] == 'TP2').sum()
+        bes     = (y['result'] == 'BE').sum()
+        sls     = (y['result'] == 'SL').sum()
+        max_dd  = (y['balance'].cummax() - y['balance']).max()
+        start_b = y['balance'].iloc[0] - y['pnl_usd'].iloc[0]
+        ret_pct = (y['balance'].iloc[-1] - start_b) / start_b * 100
+        print(f"  {yr:<6} {total:>6} {winrate:>5.0f}% {total_r:>+8.1f} {avg_r:>+7.2f} "
+              f"{tp2s:>5} {bes:>5} {sls:>5} {max_dd:>9,.0f} {ret_pct:>+7.1f}%")
+    print(f"{'─'*60}")
+
+
+def print_portfolio_cross_year(df_out: pd.DataFrame, start_balance: float):
+    """Print per-year portfolio breakdown (combined all symbols)."""
+    df_out = df_out.copy()
+    df_out['year'] = pd.to_datetime(df_out['entry_time']).dt.year
+    years = sorted(df_out['year'].unique())
+
+    if len(years) < 2:
+        return
+
+    print(f"\n{'═'*60}")
+    print(f"  PORTFOLIO — YEAR BY YEAR (shared ${start_balance:,.0f})")
+    print(f"{'═'*60}")
+    print(f"  {'Year':<6} {'Trades':>6} {'WR':>6} {'TotalR':>8} {'AvgR':>7} "
+          f"{'MaxDD':>9} {'Ret%':>7}")
+    print(f"  {'─'*6} {'─'*6} {'─'*6} {'─'*8} {'─'*7} {'─'*9} {'─'*7}")
+
+    for yr in years:
+        y = df_out[df_out['year'] == yr]
+        total   = len(y)
+        wins    = (y['pnl_r'] > 0).sum()
+        winrate = wins / total * 100
+        avg_r   = y['pnl_r'].mean()
+        total_r = y['pnl_r'].sum()
+        max_dd  = (y['portfolio_balance'].cummax() - y['portfolio_balance']).max()
+        start_b = y['portfolio_balance'].iloc[0] - y['portfolio_pnl_usd'].iloc[0]
+        ret_pct = (y['portfolio_balance'].iloc[-1] - start_b) / start_b * 100
+        print(f"  {yr:<6} {total:>6} {winrate:>5.0f}% {total_r:>+8.1f} {avg_r:>+7.2f} "
+              f"{max_dd:>9,.0f} {ret_pct:>+7.1f}%")
+    print(f"{'═'*60}")
+
+
 # ── Worker function (runs in separate process) ────────────────────────
 def run_symbol(sym_name: str, instrument, result_queue):
     """Runs in a child process — fetches from Dukascopy, backtests, sends results back."""
@@ -438,6 +590,7 @@ if __name__ == "__main__":
         trades = backtest(sym['name'], m15, h1, h4)
         all_trades.extend(trades)
         print_stats(trades, sym['name'])
+        print_cross_year_table(trades, sym['name'])
 
     else:
         # Multiple symbols — run in parallel processes
@@ -466,6 +619,7 @@ if __name__ == "__main__":
                 print(f"\n[{sym_name}] finished — {len(trades)} trades")
                 results[sym_name] = trades
                 print_stats(trades, sym_name)
+                print_cross_year_table(trades, sym_name)
 
         for p in processes:
             p.join()
@@ -487,7 +641,7 @@ if __name__ == "__main__":
         shared_pnl = []
         shared_bals = []
         for _, row in df_out.iterrows():
-            risk_usd = shared_bal * (RISK_PCT / 100)
+            risk_usd = shared_bal * RISK_PCT
             pnl_usd  = row['pnl_r'] * risk_usd
             shared_bal += pnl_usd
             shared_pnl.append(round(pnl_usd, 2))
@@ -496,7 +650,7 @@ if __name__ == "__main__":
         df_out['portfolio_pnl_usd'] = shared_pnl
         df_out['portfolio_balance'] = shared_bals
 
-        out_path = "trades_dsk.csv"
+        out_path = "backtest.csv"
         df_out.to_csv(out_path, index=False)
         print(f"\nTrade log → {out_path}  ({len(all_trades)} trades across all symbols)")
 
@@ -530,6 +684,7 @@ if __name__ == "__main__":
         print(f"  Return    : {(final_portfolio-START_BALANCE)/START_BALANCE*100:+.1f}%")
         print(f"  Monthly   : {(final_portfolio-START_BALANCE)/START_BALANCE*100/months:+.2f}%/month")
         print(f"{'='*50}")
+        print_portfolio_cross_year(df_out, START_BALANCE)
     else:
         print("\nNo trades — check MT5 connection and symbol names")
 
