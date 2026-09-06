@@ -16,7 +16,7 @@ Current instruments: `XAUUSD`, `EURUSD`, `USDJPY`.
 
 ---
 
-## Performance — 11-Year Backtest (2016–2026)
+## Performance — 10-Year Performance (2016 YTD)
 
 Backtested on Dukascopy OHLCV data. Walk-forward, no lookahead. 1% fixed risk per trade, 1:2 risk-to-reward ratio.
 
