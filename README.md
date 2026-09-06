@@ -2,7 +2,7 @@
 
 # NM-ST5
 
-A quantitative, structure-driven, zero-discretion CFD system.
+A quantitative, structure-driven, zero-discretion CFD model.
 
 </div>
 
