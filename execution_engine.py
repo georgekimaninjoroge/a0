@@ -116,7 +116,7 @@ class MT5Bridge:
             if tick is None:
                 continue
             pip_val = tick.trade_tick_value / tick.trade_tick_size
-            risk_usd = sl_dist * pip_val * p.volume * 100000
+            risk_usd = sl_dist * pip_val * p.volume
             total_risk += risk_usd
         return (total_risk / balance) * 100 if balance > 0 else 0.0
 
@@ -175,12 +175,21 @@ class PositionSizer:
         if info is None:
             return 0.0
 
-        pip_val  = info.trade_tick_value / info.trade_tick_size
+        # Hardcoded pip values (USD per pip per 1.0 lot) — matches position size calculator
+        # MT5 trade_tick_value unreliable on some brokers (quote currency, not USD)
+        PIP_VALUES = {
+            "EURUSD": 10.0, "GBPUSD": 10.0, "AUDUSD": 10.0, "NZDUSD": 10.0,
+            "USDJPY": 6.61, "USDCAD": 7.23, "USDCHF": 11.36,
+            "EURJPY": 6.61, "GBPJPY": 6.48, "AUDJPY": 6.59, "CADJPY": 6.59,
+            "EURGBP": 12.25, "EURAUD": 6.43, "GBPAUD": 6.43,
+            "XAUUSD": 1.0,
+        }
+        pip_val  = PIP_VALUES.get(symbol, 10.0)  # default 10 for USD-quoted pairs
         lot_step = info.volume_step
         lot_min  = info.volume_min
         lot_max  = info.volume_max
 
-        lot_raw = risk_usd / (sl_pips * pip_val * 100000)
+        lot_raw = risk_usd / (sl_pips * pip_val)
         lot     = round(lot_raw / lot_step) * lot_step
         lot     = max(lot_min, min(lot_max, lot))
         return round(lot, 2)
@@ -202,6 +211,14 @@ class OrderManager:
             return False
 
         deviation = 10
+
+        # Detect supported filling mode (broker-specific)
+        filling_mode = mt5.ORDER_FILLING_IOC
+        filling_type = info.filling_mode  # bitmask: 1=FOK, 2=IOC, 4=RETURN
+        if filling_type & 1:   filling_mode = mt5.ORDER_FILLING_FOK
+        elif filling_type & 2: filling_mode = mt5.ORDER_FILLING_IOC
+        else:                  filling_mode = mt5.ORDER_FILLING_RETURN
+
         request = {
             "action":    mt5.TRADE_ACTION_DEAL,
             "symbol":    symbol,
@@ -214,7 +231,7 @@ class OrderManager:
             "magic":     magic,
             "comment":   comment,
             "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
+            "type_filling": filling_mode,
         }
         result = mt5.order_send(request)
         if result.retcode != mt5.TRADE_RETCODE_DONE:
@@ -260,32 +277,48 @@ class OrderManager:
             log.warning(f"{symbol}: lot size 0 — skipping")
             return False
 
-        # Split into two halves for partial close
-        lot_info  = mt5.symbol_info(symbol)
-        lot_step  = lot_info.volume_step
-        lot_half  = round((lot_total * self.cfg.tp1_pct) / lot_step) * lot_step
-        lot_half  = max(lot_info.volume_min, lot_half)
-        lot_rest  = round((lot_total - lot_half) / lot_step) * lot_step
-        lot_rest  = max(lot_info.volume_min, lot_rest)
-
-        # Place TP1 portion
-        ok1 = self._send_order(symbol, order_type, lot_half, entry, sl, tp1,
-                               magic, f"NXCPTL_TP1_{zone.zone_type.name}")
-        # Place TP2 portion
-        ok2 = self._send_order(symbol, order_type, lot_rest, entry, sl, tp2,
-                               magic, f"NXCPTL_TP2_{zone.zone_type.name}")
-        return ok1 and ok2
+        # Single position — full size, TP at 2R. BE triggered externally at 1R.
+        return self._send_order(symbol, order_type, lot_total, entry, sl, tp2,
+                                magic, f"NXCPTL_{zone.zone_type.name}")
 
     def move_sl_to_breakeven(self, symbol: str, magic: int):
-        """After TP1 hit, move SL of remaining position to entry price."""
+        """Move SL to BE when current price has reached 1R from entry."""
         positions = mt5.positions_get(symbol=symbol)
         if not positions:
             return
+
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            return
+
         for p in positions:
             if p.magic != magic:
                 continue
-            if "TP2" not in p.comment:
+            if "NXCPTL" not in p.comment:
                 continue
+
+            sym_info = mt5.symbol_info(symbol)
+            if sym_info is None:
+                continue
+
+            # Already at BE — skip
+            if abs(p.sl - p.price_open) < sym_info.point * 2:
+                continue
+
+            r = abs(p.price_open - p.sl)
+            if r <= 0:
+                continue
+
+            # Check if price has moved 1R in our favour
+            if p.type == 0:  # BUY
+                be_trigger = p.price_open + r
+                if tick.bid < be_trigger:
+                    continue
+            else:  # SELL
+                be_trigger = p.price_open - r
+                if tick.ask > be_trigger:
+                    continue
+
             request = {
                 "action":   mt5.TRADE_ACTION_SLTP,
                 "position": p.ticket,
@@ -294,7 +327,7 @@ class OrderManager:
             }
             result = mt5.order_send(request)
             if result.retcode == mt5.TRADE_RETCODE_DONE:
-                log.info(f"{symbol}: SL moved to breakeven {p.price_open:.5f}")
+                log.info(f"{symbol}: SL moved to BE at {p.price_open:.5f} (1R reached)")
 
 
 # ── Main execution engine ─────────────────────────────────────────────
