@@ -6,8 +6,6 @@ Modes:
 """
 
 import sys
-import csv
-import os
 import time as _time
 import logging
 from datetime import datetime, time as dtime, date
@@ -60,32 +58,19 @@ BARS         = 500
 WARMUP       = 200
 
 # ── Init ──────────────────────────────────────────────────────────────
-tv     = TvDatafeed()   # no-login
+tv     = TvDatafeed()
 sf     = SessionFilter(SESSION)
-nf     = NewsFilter()   # FF live feed
+nf     = NewsFilter()
 se     = StructureEngine()
 bridge = MT5Bridge()
+sizer  = PositionSizer(RISK)
+orders = OrderManager(bridge, sizer, RISK)
 
 # State
-trades_today:      dict[str, int] = {}
-invalidated_zones: dict[str, set] = {}
-_last_date: date = date.today()
-
-# ── Live CSV logger ───────────────────────────────────────────────────
-LIVE_CSV = "live.csv"
-_CSV_FIELDS = ["timestamp", "symbol", "direction", "trend",
-               "zone_low", "zone_high", "entry_price",
-               "sl", "tp2", "lot_tp1", "lot_tp2", "result"]
-
-def _init_csv():
-    if not os.path.exists(LIVE_CSV):
-        with open(LIVE_CSV, "w", newline="") as f:
-            csv.DictWriter(f, fieldnames=_CSV_FIELDS).writeheader()
-
-def log_trade(row: dict):
-    with open(LIVE_CSV, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=_CSV_FIELDS, extrasaction="ignore")
-        w.writerow(row)
+trades_today:       dict[str, int] = {}
+invalidated_zones:  dict[str, set] = {}
+_last_date:         date           = date.today()
+_news_fetched_date: date | None    = None   # track last news fetch
 
 
 # ── Data fetch ────────────────────────────────────────────────────────
@@ -117,18 +102,30 @@ def reset_daily():
         log.info("Daily reset — trade counts cleared")
 
 
+# ── News refresh — once per day ───────────────────────────────────────
+def maybe_refresh_news():
+    global _news_fetched_date
+    today = date.today()
+    if _news_fetched_date == today:
+        return
+    try:
+        nf.refresh()
+        _news_fetched_date = today
+        log.info("News refreshed for today")
+    except Exception as e:
+        log.warning(f"News refresh failed ({e}) — using cached/empty events")
+
+
 # ── Signal detection ──────────────────────────────────────────────────
 def detect(name: str, m15, h1) -> dict | None:
     if len(m15) < WARMUP or len(h1) < 50:
         return None
 
-    # Trend — H1 pivot + ST, M15 pivot + ST must agree
     state = se.update(None, h1, m15)
     if not state.tradeable:
         log.info(f"{name}: {state}")
         return None
 
-    # Zones on M15
     ze = ZoneEngine(impulse_mult=1.8, lookback_bars=3)
     ze.run(m15, session_filter=sf)
     ready = ze.get_entry_ready()
@@ -140,7 +137,6 @@ def detect(name: str, m15, h1) -> dict | None:
         zones     = [z for z in ready if z.zone_type == ZoneType.SUPPLY]
         direction = "SELL"
 
-    # Filter invalidated zones
     bad   = invalidated_zones.get(name, set())
     zones = [z for z in zones if (round(z.low,5), round(z.high,5)) not in bad]
 
@@ -149,8 +145,7 @@ def detect(name: str, m15, h1) -> dict | None:
         return None
 
     zone = min(zones, key=lambda z: z.high - z.low)
-
-    atr = float((m15['high'] - m15['low']).ewm(alpha=1/14, adjust=False).mean().iloc[-1])
+    atr  = float((m15['high'] - m15['low']).ewm(alpha=1/14, adjust=False).mean().iloc[-1])
 
     log.info(f"\n{'='*55}\n"
              f"  SIGNAL  {name} | {direction} | {state.trend.name}\n"
@@ -158,12 +153,7 @@ def detect(name: str, m15, h1) -> dict | None:
              f"  Entry   {zone.entry_price:.5f} @ {zone.entry_time}\n"
              f"{'='*55}")
 
-    return {
-        "name":      name,
-        "direction": direction,
-        "zone":      zone,
-        "atr":       atr,
-    }
+    return {"name": name, "direction": direction, "zone": zone, "atr": atr}
 
 
 # ── Execution ─────────────────────────────────────────────────────────
@@ -180,34 +170,15 @@ def execute(signal: dict, magic: int):
         return
 
     balance = bridge.get_balance()
-    sizer   = PositionSizer(RISK)
-    orders  = OrderManager(bridge, sizer, RISK)
-
-    ok = orders.enter_trade(symbol=name, zone=signal["zone"], atr=signal["atr"],
-                            balance=balance, magic=magic)
+    ok = orders.enter_trade(symbol=name, zone=signal["zone"],
+                            atr=signal["atr"], balance=balance, magic=magic)
     if ok:
         trades_today[name] = trades_today.get(name, 0) + 1
-        z = signal["zone"]
-        log_trade({
-            "timestamp":   datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-            "symbol":      name,
-            "direction":   signal["direction"],
-            "trend":       signal.get("trend", ""),
-            "zone_low":    round(z.low,  5),
-            "zone_high":   round(z.high, 5),
-            "entry_price": round(z.entry_price, 5),
-            "sl":          "",   # filled by execution_engine at order time
-            "tp2":         "",
-            "lot_tp1":     "",
-            "lot_tp2":     "",
-            "result":      "OPEN",
-        })
 
 
 # ── Main loop ─────────────────────────────────────────────────────────
 def main():
     log.info("NM-ST5 starting...")
-    _init_csv()
 
     if not DRY_RUN:
         if not bridge.connect():
@@ -228,20 +199,23 @@ def main():
                 _time.sleep(POLL_SECONDS)
                 continue
 
-            # News refresh once per scan
-            nf.refresh()
+            # News — once per day
+            maybe_refresh_news()
 
             for sym in SYMBOLS:
                 name = sym["name"]
 
                 # News gate
-                if nf.is_news_day(date.today(), name):
-                    log.info(f"{name}: news blackout")
-                    continue
+                try:
+                    if nf.is_news_day(date.today(), name):
+                        log.info(f"{name}: news blackout")
+                        continue
+                except Exception:
+                    pass
 
-                # BE check on open positions
+                # BE check + open position guard
                 if not DRY_RUN:
-                    bridge.move_sl_to_breakeven(name, sym["magic"])
+                    orders.move_sl_to_breakeven(name, sym["magic"])
                     if bridge.get_open_trades(sym["magic"]):
                         log.info(f"{name}: position open — managing")
                         continue
