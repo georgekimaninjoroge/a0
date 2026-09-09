@@ -1,6 +1,6 @@
 <div align="center">
 
-# NM-ST5
+# αθ
 
 A quantitative, structure-driven, zero-discretion CFD model.
 
@@ -10,7 +10,7 @@ A quantitative, structure-driven, zero-discretion CFD model.
 
 ## Overview
 
-NM-ST5 is a fully systematic execution engine for liquid CFD instruments. No discretionary input exists at any stage of the pipeline. Every condition is binary; partial-confidence entries do not execute.
+αθ is a fully systematic execution engine for liquid CFD instruments. No discretionary input exists at any stage of the pipeline. Every condition is binary; partial-confidence entries do not execute.
 
 Current instruments: `XAUUSD`, `EURUSD`, `USDJPY`.
 
