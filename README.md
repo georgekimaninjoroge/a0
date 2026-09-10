@@ -28,9 +28,9 @@ Backtested on Dukascopy OHLCV data. 1% fixed risk per trade, 1:2 risk-to-reward 
 | Instruments | XAUUSD, EURUSD, USDJPY, USDCHF |
 | Total trades | 512 |
 | Total R | +196.89 |
-| Total return | +498% |
+| Total return | +196.9% |
 | Starting capital | $10,000 |
-| Final capital | ~$59,800 |
+| Final capital | $29,690 |
 | Average annual return (arithmetic) | +17.9% |
 | CAGR | +18.0% |
 | Win rate (TP2) | 37.5% |
