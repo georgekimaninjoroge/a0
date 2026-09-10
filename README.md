@@ -16,15 +16,15 @@ Current instruments: `XAUUSD`, `EURUSD`, `USDJPY`, `USDCHF`.
 
 ---
 
-## Performance: 2016 – 2026 YTD (10.8 Years)
+## Performance: 2016 YTD 
 
 Backtested on Dukascopy OHLCV data. 1% fixed risk per trade, 1:2 risk-to-reward ratio.
 
-### Portfolio Summary (10.8 Years)
+### Portfolio Summary 
 
 | Metric | Value |
 |---|---|
-| Period | 2016 – 2026 YTD (10.8 years) |
+| Period | 2016 – 2026 YTD |
 | Instruments | XAUUSD, EURUSD, USDJPY, USDCHF |
 | Total trades | 512 |
 | Total R | +196.89 |
@@ -42,7 +42,7 @@ Backtested on Dukascopy OHLCV data. 1% fixed risk per trade, 1:2 risk-to-reward 
 | Calmar ratio | 2.05 |
 | Positive years | 11 / 11 |
 
-### Year-by-Year Breakdown (2016 – 2026 YTD)
+### Year-by-Year Breakdown
 
 | Year | Trades | Total R | Win Rate | Max DD | Return |
 |---|---|---|---|---|---|
@@ -58,7 +58,7 @@ Backtested on Dukascopy OHLCV data. 1% fixed risk per trade, 1:2 risk-to-reward 
 | 2025 | 53 | +7.31 | 26.4% | −10.07% | +7.3% |
 | 2026 | 57 | +27.87 | 40.4% | −3.58% | +27.9% |
 
-### Per-Symbol Performance (2016 – 2025, 10 Years)
+### Per-Symbol Performance
 
 | Symbol | Total R | Positive Years | Best Year | Worst Year |
 |---|---|---|---|---|
