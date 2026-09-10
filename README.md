@@ -40,7 +40,7 @@ Backtested on Dukascopy OHLCV data. 1% fixed risk per trade, 1:2 risk-to-reward 
 | Sharpe ratio (0% RFR) | 2.37 |
 | Sharpe ratio (4% RFR) | 1.84 |
 | Calmar ratio | 2.05 |
-| Positive years | 11 / 11 |
+| Positive years | 10 / 10 |
 
 ### Year-by-Year Breakdown
 
