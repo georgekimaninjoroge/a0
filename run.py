@@ -1,5 +1,5 @@
 """
-Run.py — NM-ST5 live execution
+Run.py — αθ live execution
 Modes:
   python Run.py        → live (MT5 orders)
   python Run.py --dry  → dry run (signals only)
@@ -8,10 +8,12 @@ Modes:
 import sys
 import time as _time
 import logging
-from datetime import datetime, time as dtime, date
+from datetime import datetime, timedelta, time as dtime, date
 
+import logging
 import pandas as pd
 from tvDatafeed import TvDatafeed, Interval
+logging.getLogger("tvDatafeed").setLevel(logging.ERROR)
 
 from structure_engine import StructureEngine, Trend
 from zone_engine      import ZoneEngine, ZoneType, ZoneStatus
@@ -23,10 +25,12 @@ from execution_engine import (MT5Bridge, OrderManager, PositionSizer,
 sys.stdout.reconfigure(encoding='utf-8', errors='ignore')
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("NM-ST5")
+log = logging.getLogger("")
 
 # ── Mode ──────────────────────────────────────────────────────────────
-DRY_RUN = "--dry" in sys.argv
+DRY_RUN        = "--dry"    in sys.argv
+NEWS_OFF       = "--nonews" in sys.argv
+MAX_TRADES_DAY = 1   # max trades per symbol per day
 log.info(f"=== {'DRY RUN' if DRY_RUN else 'LIVE'} MODE ===")
 
 # ── Symbols ───────────────────────────────────────────────────────────
@@ -34,6 +38,7 @@ SYMBOLS = [
     {"name": "XAUUSD", "symbol": "XAUUSD", "exchange": "OANDA",  "magic": 20250001},
     {"name": "EURUSD", "symbol": "EURUSD", "exchange": "FX_IDC", "magic": 20250002},
     {"name": "USDJPY", "symbol": "USDJPY", "exchange": "FX_IDC", "magic": 20250003},
+    {"name": "USDCHF", "symbol": "USDCHF", "exchange": "FX_IDC", "magic": 20250004},
 ]
 
 # ── Risk ──────────────────────────────────────────────────────────────
@@ -53,7 +58,7 @@ SESSION = SessionConfig(
     timezone = "Africa/Nairobi",
 )
 
-POLL_SECONDS = 60
+POLL_SECONDS = 300
 BARS         = 500
 WARMUP       = 200
 
@@ -126,7 +131,7 @@ def detect(name: str, m15, h1) -> dict | None:
         log.info(f"{name}: {state}")
         return None
 
-    ze = ZoneEngine(impulse_mult=1.8, lookback_bars=3)
+    ze = ZoneEngine(impulse_mult=1.0, lookback_bars=3)
     ze.run(m15, session_filter=sf)
     ready = ze.get_entry_ready()
 
@@ -160,7 +165,7 @@ def detect(name: str, m15, h1) -> dict | None:
 def execute(signal: dict, magic: int):
     name = signal["name"]
 
-    if trades_today.get(name, 0) >= 1:
+    if trades_today.get(name, 0) >= MAX_TRADES_DAY:
         log.info(f"{name}: daily limit reached")
         return
 
@@ -176,9 +181,15 @@ def execute(signal: dict, magic: int):
         trades_today[name] = trades_today.get(name, 0) + 1
 
 
+# ── M15 close timer ──────────────────────────────────────────────────
+def next_m15_close(now: datetime) -> datetime:
+    next_min = (now.minute // 15 + 1) * 15
+    delta    = timedelta(minutes=next_min - now.minute, seconds=-now.second, microseconds=-now.microsecond)
+    return now + delta
+
 # ── Main loop ─────────────────────────────────────────────────────────
 def main():
-    log.info("NM-ST5 starting...")
+    log.info("αθ starting...")
 
     if not DRY_RUN:
         if not bridge.connect():
@@ -195,7 +206,10 @@ def main():
 
             # Session gate
             if not sf.is_trade_time(pd.Timestamp.now(tz="UTC")):
-                log.info("Outside session — sleeping")
+                nxt  = next_m15_close(datetime.now())
+                secs = int((nxt - datetime.now()).total_seconds())
+                m, s = divmod(secs, 60)
+                log.info(f"Outside session | Next M15: {nxt.strftime('%H:%M:%S')} ({m}m {s}s)")
                 _time.sleep(POLL_SECONDS)
                 continue
 
@@ -206,12 +220,15 @@ def main():
                 name = sym["name"]
 
                 # News gate
-                try:
-                    if nf.is_news_day(date.today(), name):
-                        log.info(f"{name}: news blackout")
-                        continue
-                except Exception:
-                    pass
+                if not NEWS_OFF:
+                    try:
+                        if nf.is_news_day(date.today(), name):
+                            log.info(f"{name}: news blackout")
+                            continue
+                    except Exception:
+                        pass
+                else:
+                    log.debug(f"{name}: news filter OFF")
 
                 # BE check + open position guard
                 if not DRY_RUN:
@@ -235,7 +252,10 @@ def main():
                 else:
                     execute(signal, sym["magic"])
 
-            log.info(f"Sleeping {POLL_SECONDS}s...")
+            nxt   = next_m15_close(datetime.now())
+            secs  = int((nxt - datetime.now()).total_seconds())
+            m, s  = divmod(secs, 60)
+            log.info(f"Sleeping {POLL_SECONDS}s | Next M15 close: {nxt.strftime('%H:%M:%S')} ({m}m {s}s)")
             _time.sleep(POLL_SECONDS)
 
     except KeyboardInterrupt:
