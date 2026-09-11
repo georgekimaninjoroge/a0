@@ -182,7 +182,7 @@ class PositionSizer:
             "USDJPY": 6.61, "USDCAD": 7.23, "USDCHF": 11.36,
             "EURJPY": 6.61, "GBPJPY": 6.48, "AUDJPY": 6.59, "CADJPY": 6.59,
             "EURGBP": 12.25, "EURAUD": 6.43, "GBPAUD": 6.43,
-            "XAUUSD": 1.0,
+            "USDCHF": 11.92, "XAUUSD": 1.0,
         }
         pip_val  = PIP_VALUES.get(symbol, 10.0)  # default 10 for USD-quoted pairs
         lot_step = info.volume_step
