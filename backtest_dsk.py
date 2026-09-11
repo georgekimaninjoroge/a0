@@ -11,11 +11,9 @@ from datetime import datetime, time as dtime, date, timedelta
 import dukascopy_python
 from dukascopy_python.instruments import (
     INSTRUMENT_FX_METALS_XAU_USD,
-    INSTRUMENT_FX_CROSSES_EUR_AUD,
-    INSTRUMENT_FX_CROSSES_EUR_GBP,
-    INSTRUMENT_FX_MAJORS_AUD_USD,
     INSTRUMENT_FX_MAJORS_USD_JPY,
-    INSTRUMENT_FX_MAJORS_EUR_USD
+    INSTRUMENT_FX_MAJORS_EUR_USD,
+    INSTRUMENT_FX_MAJORS_USD_CHF
 )
 import time as _time
 
@@ -35,15 +33,15 @@ SYMBOLS = [
     {"name": "XAUUSD", "dsk": INSTRUMENT_FX_METALS_XAU_USD},
     {"name": "USDJPY", "dsk": INSTRUMENT_FX_MAJORS_USD_JPY},
     {"name": "EURUSD", "dsk": INSTRUMENT_FX_MAJORS_EUR_USD},
-
-    ]
+    {"name": "USDCHF", "dsk": INSTRUMENT_FX_MAJORS_USD_CHF},  
+        ]
 
 # Confirmed real history depth via test_dukascopy.py:
 #   XAUUSD -> 2010, EURGBP -> 2014, USDJPY -> 2012
 # Use 2014 as common start so all 3 symbols cover the same window.
-HISTORY_START   = datetime(2016, 1, 1) 
-HISTORY_END = datetime(2017, 1, 1)
-#  HISTORY_END     = datetime.now()
+HISTORY_START   = datetime(2026, 9, 1) 
+#HISTORY_END = datetime(2019, 1, 1)
+HISTORY_END     = datetime.now()
 WARMUP          = 300
 STEP            = 1
 BE_TRIGGER_R    = 1   # lowered from 1.5 — arm BE earlier, protect capital in ranging envs
