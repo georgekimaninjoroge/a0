@@ -37,7 +37,7 @@ Backtested on Dukascopy OHLCV data. 1% fixed risk per trade, 1:2 risk-to-reward 
 | Expectancy per trade | +0.38R |
 | Profit factor | 2.05 |
 | Max drawdown | −8.8% |
-| Absolute drawdown | −0% |
+| Absolute drawdown | 0% |
 | Sharpe ratio (0% RFR) | 2.37 |
 | Sharpe ratio (4% RFR) | 1.84 |
 | Calmar ratio | 2.05 |
