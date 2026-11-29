@@ -73,4 +73,4 @@ Backtested on Dukascopy OHLCV data. 1% fixed risk per trade, 1:2 risk-to-reward 
 
 ## License
 
-Proprietary. Source provided for evaluation purposes only. No license is granted to use, copy, modify, or redistribute.
+Source provided for evaluation purposes only.
