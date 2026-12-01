@@ -6,8 +6,6 @@ A quantitative, structure-driven, zero-discretion CFD model.
 
 </div>
 
----
-
 ## Overview
 
 αθ is a fully systematic execution engine for liquid CFD instruments. No discretionary input exists at any stage of the pipeline. Every condition is binary; partial-confidence entries do not execute.
